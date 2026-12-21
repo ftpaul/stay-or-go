@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderSurface, SessionPromptCache } from 'claude-code'
+import type { EngineInterface, Register, RenderSurface, SessionMessage, SessionPromptCache } from 'claude-code'
 
 import type { CacheInfo, SummaryStep } from '../types'
 
@@ -11,6 +11,10 @@ const GROWTH_TOKENS = 100_000
 // Most transcript characters sent to the summary model (about 25K tokens).
 // `session.redact` refuses a text longer than this.
 const MAX_CHARS = 100_000
+// Characters kept of each message: all of them, and less only when the session is too long.
+const MESSAGE_LIMITS = [MAX_CHARS, 8000, 2000]
+// Characters kept at each end of a tool result.
+const RESULT_CHARS = 300
 
 const cache = atom({ plugin: 'stay-or-go', key: 'cache' } as const, null)
 const tokens = atom({ plugin: 'stay-or-go', key: 'tokens' } as const, 0)
@@ -39,9 +43,18 @@ const thousands = (n: number) => `${Math.round(n / 1000)}K`
 const FROM_PERSON: readonly string[] = ['composer', 'bridge', 'sdk', 'slack-ping', 'auto-continuation']
 
 // A cut can leave part of a credential that the masking no longer knows. So a text
-// that is too long is masked before the cut. The rest is masked in one call later.
+// that is too long is masked before the cut, with a margin for the part at the edge.
+// The rest is masked in one call later.
+const MARGIN = 10_000
 const cut = async ($: EngineInterface, text: string, max: number) =>
-  text.length <= max ? text : (await $.session.redact(text.slice(0, 10_000))).slice(0, max)
+  text.length <= max ? text : (await $.session.redact(text.slice(0, Math.min(max + MARGIN, MAX_CHARS)))).slice(0, max)
+
+// The start and the end: a command's error or result is often in its last lines.
+async function ends($: EngineInterface, text: string) {
+  if (text.length <= 2 * RESULT_CHARS) return text
+  const tail = (await $.session.redact(text.slice(-MARGIN))).slice(-RESULT_CHARS)
+  return `${await cut($, text, RESULT_CHARS)} … ${tail}`
+}
 
 // Kept values come back from the transcript file, which anyone can edit.
 const isSize = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0
@@ -64,40 +77,150 @@ async function refresh($: EngineInterface) {
   await update($, now, () => t)
 }
 
-async function writeSummary($: EngineInterface): Promise<string | null> {
-  const rows = await $.session.messages({ last: 400 })
-  if (!Array.isArray(rows)) return null
+type ToolUse = SessionMessage['toolUses'][number]
 
-  const lines: string[] = []
-  let size = 0
-  for (const r of [...rows].reverse()) {
-    const tools: string[] = []
-    for (const u of r.toolUses) {
-      const detail = u.input.file_path ?? u.input.command
-      tools.push(typeof detail === 'string' ? `${u.tool}: ${await cut($, detail, 200)}` : u.tool)
+const commandOf = (u: ToolUse) => (typeof u.input.command === 'string' ? u.input.command : '')
+
+// Results that say how the work stands. Others, such as file contents, are not sent.
+const isTelling = (u: ToolUse) => u.isError === true || /\b(git|gh|test|tests)\b/.test(commandOf(u))
+
+async function describe($: EngineInterface, r: SessionMessage, limit: number) {
+  const tools: string[] = []
+  const results: string[] = []
+  for (const u of r.toolUses) {
+    const detail = u.input.file_path ?? u.input.command
+    tools.push(typeof detail === 'string' ? `${u.tool}: ${await cut($, detail, 200)}` : u.tool)
+    if (u.text && isTelling(u)) results.push(`\n[result of ${u.tool}: ${await ends($, u.text)}]`)
+  }
+  // Reminders are the engine's own text, not the person's.
+  const text = await cut($, r.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim(), limit)
+  if (!text && tools.length === 0) return ''
+  return `${r.role.toUpperCase()}: ${text}${tools.length ? ` [tools: ${tools.join('; ')}]` : ''}${results.join('')}`
+}
+
+async function transcript($: EngineInterface, rows: readonly SessionMessage[]) {
+  let lines: string[] = []
+  for (const limit of MESSAGE_LIMITS) {
+    lines = []
+    for (const r of rows) {
+      const line = await describe($, r, limit)
+      if (line) lines.push(line)
     }
-    const text = await cut($, r.text, 2000)
-    if (!text && tools.length === 0) continue
-    const line = `${r.role.toUpperCase()}: ${text}${tools.length ? ` [tools: ${tools.join('; ')}]` : ''}`
+    if (lines.join('\n').length <= MAX_CHARS) return lines.join('\n')
+  }
+  // Still too long: keep the first message, which often holds the goal, and the newest.
+  const first = (lines[0] ?? '').slice(0, MAX_CHARS / 10)
+  const gap = '[older messages left out]'
+  const kept: string[] = []
+  let size = first.length + gap.length + 1
+  for (const line of lines.slice(1).reverse()) {
     if (size + line.length + 1 > MAX_CHARS) break
-    lines.unshift(line)
+    kept.unshift(line)
     size += line.length + 1
   }
-  if (lines.length === 0) return null
+  return [first, gap, ...kept].join('\n')
+}
+
+// `gh pr create` as a command, not as words in a quoted text or a here-document.
+const HEREDOC = /<<-?\s*(['"]?)(\w+)\1[\s\S]*?\n\s*\2\b/g
+const CREATE = /(?:^|[\n;&|(])\s*(?:\w+=\S*\s+)*gh\s+pr\s+create\b/
+const isCreate = (u: ToolUse) => CREATE.test(commandOf(u).replace(HEREDOC, ''))
+const PULL_REQUEST = /https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\/pull\/\d+/g
+
+// Only pull requests this session created, not ones it read. `gh` prints the address
+// alone on a line. A command such as `| tail -2` can cut it off: then the next new
+// address that Claude reads or writes is the one.
+function createdPullRequests(rows: readonly SessionMessage[]) {
+  const urls = new Set<string>()
+  let isMissing = false
+  const lookIn = (text: string) => {
+    const url = isMissing ? text.match(PULL_REQUEST)?.find(found => !urls.has(found)) : undefined
+    if (url === undefined) return
+    urls.add(url)
+    isMissing = false
+  }
+  for (const r of rows) {
+    if (r.role === 'assistant') lookIn(r.text)
+    for (const u of r.toolUses) {
+      const text = u.text ?? ''
+      if (u.isError || !isCreate(u)) {
+        lookIn(text)
+        continue
+      }
+      const printed = text.split('\n').map(line => line.trim()).filter(line => line.replace(PULL_REQUEST, '') === '' && line)
+      for (const url of printed) urls.add(url)
+      isMissing = printed.length === 0
+    }
+  }
+  return [...urls]
+}
+
+async function branchOf($: EngineInterface, cwd: string) {
+  try {
+    const { exitCode, stdout } = await $.process.run(['git', 'branch', '--show-current'], { cwd, timeoutMs: 5000 })
+    return exitCode === 0 ? stdout.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+// Written by code and not by the model, so the addresses are exact.
+async function writeLinks($: EngineInterface, rows: readonly SessionMessage[]) {
+  const folder = await $.session.root()
+  const branch = await branchOf($, folder)
+  const { transcriptPath } = await $.session.info()
+  const home = /^\/(?:Users|home)\/[^/]+(?=\/)/.exec(transcriptPath)?.[0]
+  const short = (path: string) => (home && path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path)
+  const [, day, month, year, time = ''] = new Date(await $.clock.now()).toUTCString().split(' ')
+  return [
+    `Hand-off from an earlier Claude Code session, written ${Number(day)} ${month} ${year}, ${time.slice(0, 5)} UTC. ` +
+      'The state can be older than the repository: check the links before you act.',
+    '',
+    '## Links',
+    ...createdPullRequests(rows).map(url => `- Pull request created: ${url}`),
+    ...(branch ? [`- Branch: ${branch}`] : []),
+    `- Folder: ${short(folder)}`,
+    ...(transcriptPath ? [`- Full transcript, if a detail is missing: ${short(transcriptPath)}`] : []),
+  ].join('\n')
+}
+
+const PROMPT = `Write a hand-off from this Claude Code session to a new session that has seen none of it. Use exactly these Markdown headings, in this order. Leave out a heading that has nothing true to say.
+
+## Goal
+What the user wants and why, in one to three sentences. Use the latest goal if it changed.
+## State now
+What is done, what is verified and what is not. Give each pull request or issue as its full URL with its last known status.
+## Next step
+The one action to take first, specific enough to start. If the work waits for the user, say for what. Then other open work, as a short list.
+## Decisions
+One line each: the decision, then the reason. Put "(Claude)" after a decision that the user did not make or approve.
+## Tried and rejected
+Approaches to this work that failed or were dropped, and why.
+## Facts to keep
+Only numbers, limits, commands and error messages that the next session needs.
+
+Rules: include a point only if the next session would act differently without it. Leave out trouble with tools that is now solved. Say each thing once. Copy URLs, paths, names, numbers and commands exactly. When a later message contradicts an earlier one, keep only the later one. Never invent. If you are unsure, say so. Aim for 300 to 500 words. Start with the first heading.
+
+SESSION:
+`
+
+async function writeSummary($: EngineInterface): Promise<string | null> {
+  const rows = await $.session.messages()
+  if (!Array.isArray(rows)) return null
+
+  const text = await transcript($, rows)
+  if (!text) return null
 
   const reply = await $.model.complete({
     model: 'haiku',
-    maxTokens: 1500,
+    maxTokens: 3000,
     system:
       'You write hand-off notes so a new coding session can continue work. ' +
       'Use short, plain sentences. Never invent facts that are not in the transcript.',
-    prompt:
-      'Summarize this Claude Code session so a fresh session can continue it. Sections: ' +
-      'Goal; What was done (files, commits, PRs); Decisions the user made; Open work and next step; ' +
-      'Key file paths. Under 300 words.\n\n' +
-      (await $.session.redact(lines.join('\n'))),
+    prompt: PROMPT + (await $.session.redact(text)),
   })
-  return reply.isAnswered && reply.text.trim() ? reply.text : null
+  if (!reply.isAnswered || !reply.text.trim()) return null
+  return `${await writeLinks($, rows)}\n\n${reply.text.trim()}\n`
 }
 
 async function copySummary($: EngineInterface, surface: RenderSurface) {
