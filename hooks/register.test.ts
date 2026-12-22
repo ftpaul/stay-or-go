@@ -20,7 +20,7 @@ function engine(on: any, setup: Setup = {}) {
     await setup.during?.()
     calls.model += 1
     calls.prompts.push(e.prompt)
-    return { value: isAnswered ? { isAnswered, text: 'SUMMARY', usage: {} } : { isAnswered, reason: 'api-error' } }
+    return { value: isAnswered ? { isAnswered, text: 'SUMMARY', usage: {} } : { isAnswered, reason: 'api-error', status: 429, error: 'rate_limit' } }
   })
   on('session.root', () => ({ value: '/Users/me/app' }))
   on('session.info', () => ({ value: { transcriptPath: setup.transcriptPath ?? '/Users/me/.claude/projects/app/one.jsonl' } }))
@@ -224,9 +224,19 @@ test('the button copies a summary that names the files', async ($: any, on: any)
   await ui.unmount()
 })
 
-for (const [why, bad] of [
-  ['the model fails', { isAnswered: false }],
-  ['the clipboard fails', { isCopied: false }],
+for (const [why, bad, reason] of [
+  ['the model fails', { isAnswered: false }, 'API error 429 (rate_limit)'],
+  ['the clipboard fails', { isCopied: false }, 'could not copy (no-clipboard)'],
+  [
+    'a call throws',
+    {
+      // The test engine skips a hook that throws, so the plugin's call has no answer and throws.
+      during: () => {
+        throw new Error('boom')
+      },
+    },
+    'no implementation for model.complete',
+  ],
 ] as const)
   test(`when ${why}, the button comes back`, async ($: any, on: any) => {
     const setup: Setup = { ...bad }
@@ -235,7 +245,7 @@ for (const [why, bad] of [
     setup.rows = ROWS
     const ui = await mount($)
     await ui.press({ key: 'copy-summary' })
-    expect((await ui.find({ type: 'Text', text: /Summary/ }))?.text).toBe('Summary failed. Try again.')
+    expect((await ui.find({ type: 'Text', text: /Summary/ }))?.text).toContain(`Summary failed: ${reason}`)
     expect((await ui.find({ key: 'copy-summary' })) !== undefined).toBe(true)
     await ui.unmount()
   })
