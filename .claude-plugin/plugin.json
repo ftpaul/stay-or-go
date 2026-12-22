@@ -1,6 +1,6 @@
 {
   "name": "stay-or-go",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Shows when your prompt cache expires, and when a new session is likely to cost less.",
   "types": "./types/index.d.ts",
   "author": {

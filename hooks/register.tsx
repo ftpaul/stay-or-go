@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderSurface, SessionMessage, SessionPromptCache } from 'claude-code'
+import type { EngineInterface, Register, RenderSurface, SessionMessage, SessionPromptCache, ModelCompleteResult } from 'claude-code'
 
 import type { CacheInfo, SummaryStep } from '../types'
 
@@ -22,6 +22,7 @@ const start = atom({ plugin: 'stay-or-go', key: 'start' } as const, 0)
 const newSession = atom({ plugin: 'stay-or-go', key: 'newSession' } as const, '')
 const now = atom({ plugin: 'stay-or-go', key: 'now' } as const, 0)
 const summary = atom({ plugin: 'stay-or-go', key: 'summary' } as const, 'idle')
+const failure = atom({ plugin: 'stay-or-go', key: 'failure' } as const, '')
 
 const TTL_MS = { '5m': 5 * 60 * 1000, '1h': 60 * 60 * 1000 } as const
 
@@ -296,12 +297,21 @@ Rules: include a point only if the next session would act differently without it
 SESSION:
 `
 
-async function writeSummary($: EngineInterface): Promise<string | null> {
+// Why the model gave no summary, in words for the failure line.
+function noReply(reply: ModelCompleteResult) {
+  if (reply.isAnswered || reply.reason === 'empty-reply') return 'the model sent no text'
+  if (reply.reason === 'aborted') return 'the call was stopped'
+  return reply.status === null ? 'no response from the API' : `API error ${reply.status} (${reply.error})`
+}
+
+const NOTHING = { reason: 'no messages to summarize' }
+
+async function writeSummary($: EngineInterface): Promise<{ text: string } | { reason: string }> {
   const rows = await $.session.messages()
-  if (!Array.isArray(rows)) return null
+  if (!Array.isArray(rows)) return NOTHING
 
   const text = await transcript($, rows)
-  if (!text) return null
+  if (!text) return NOTHING
 
   const reply = await $.model.complete({
     model: 'haiku',
@@ -311,8 +321,8 @@ async function writeSummary($: EngineInterface): Promise<string | null> {
       'Use short, plain sentences. Never invent facts that are not in the transcript.',
     prompt: PROMPT + (await $.session.redact(text)),
   })
-  if (!reply.isAnswered || !reply.text.trim()) return null
-  return `${await writeLinks($, rows)}\n\n${reply.text.trim()}\n`
+  if (!reply.isAnswered || !reply.text.trim()) return { reason: noReply(reply) }
+  return { text: `${await writeLinks($, rows)}\n\n${reply.text.trim()}\n` }
 }
 
 async function copySummary($: EngineInterface, surface: RenderSurface) {
@@ -320,14 +330,23 @@ async function copySummary($: EngineInterface, surface: RenderSurface) {
   await update($, summary, () => 'writing')
 
   let step: SummaryStep = 'failed'
+  let reason = ''
   try {
-    const text = await writeSummary($)
+    const written = await writeSummary($)
     // A prompt sent meanwhile ends the offer: leave the clipboard alone.
     if ((await read($, summary)) !== 'writing') return
-    if (text !== null && (await $.ui.copy({ text, surface })).isCopied) step = 'copied'
-  } catch {
-    step = 'failed'
+    if ('reason' in written) reason = written.reason
+    else {
+      const copy = await $.ui.copy({ text: written.text, surface })
+      if (copy.isCopied) step = 'copied'
+      else reason = `could not copy (${copy.reason})`
+    }
+  } catch (error) {
+    // One line, and short: the row is small.
+    const message = error instanceof Error ? error.message : String(error)
+    reason = (message.trim().split('\n')[0] ?? '').slice(0, 100).replace(/\.+$/, '') || 'unknown error'
   }
+  await update($, failure, () => reason)
   await update($, summary, was => (was === 'writing' ? step : was))
 }
 
@@ -392,6 +411,7 @@ export const register: Register = on => {
     const used = await read($, tokens)
     const first = await read($, start)
     const step = await read($, summary)
+    const reason = await read($, failure)
 
     const hasCache = isCache(info) && t > 0
     const size = isSize(used) ? `Context: ${thousands(used)}` : ''
@@ -423,7 +443,7 @@ export const register: Register = on => {
         </Text>
         {step === 'writing' ? <Text dimColor>Writing summary…</Text> : null}
         {step === 'copied' ? <Text dimColor>Summary copied. Paste it in a new session.</Text> : null}
-        {step === 'failed' ? <Text color="yellow">Summary failed. Try again.</Text> : null}
+        {step === 'failed' ? <Text color="yellow">{`Summary failed: ${reason}. Try again.`}</Text> : null}
         {step === 'idle' || step === 'failed' ? (
           <Button key="copy-summary" label="Copy summary" onPress={press => copySummary($, press.surface)} />
         ) : null}

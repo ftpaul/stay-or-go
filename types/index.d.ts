@@ -22,6 +22,8 @@ declare module 'claude-code' {
       /** The time the row is drawn for. */
       now: number
       summary: SummaryStep
+      /** Why the last summary failed, shown while `summary` is 'failed'. */
+      failure: string
     }
   }
 }
