@@ -386,6 +386,51 @@ test('the words "gh pr create" inside a text are not a command', async ($: any, 
   expect((await summarize($, on, { rows })).copied.includes('Pull request created')).toBe(false)
 })
 
+const created = async ($: any, on: any, rows: unknown[]) =>
+  ((await summarize($, on, { rows })).copied.match(/(?<=Pull request created: \S*\/pull\/)\d+/g) ?? []).map(Number)
+const pr = (n: number) => `https://github.com/me/app/pull/${n}`
+
+for (const [why, rows, numbers] of [
+  ['a piped failure: it exists', [bash('gh pr create 2>&1 | tail -3', `a pull request for branch "x" into branch "main" already exists:\n${pr(7)}`), bash('gh pr view --json url', pr(7))], []],
+  ['a piped failure: no login', [bash('gh pr create | tail -3', 'To get started with GitHub CLI, please run:  gh auth login'), bash('gh pr list', pr(3))], []],
+  ['a dry run', [bash('gh pr create --fill --dry-run', 'Would have created'), bash('gh pr list', pr(3))], []],
+  ['a later part fails', [bash('gh pr create --fill && gh pr checks', `${pr(7)}\nbuild pending`, true)], [7]],
+  ['a list in the same command', [bash('gh pr create --fill && gh pr list', `${pr(7)}\n${pr(7)}\n${pr(5)}\n${pr(4)}`)], [7]],
+  ['two in one command', [bash('gh pr create -H a; gh pr create -H b', `${pr(7)}\n${pr(8)}`)], [7, 8]],
+  ['another one is read first', [bash('gh pr create | tail -2', 'hint'), bash('gh pr view 3 --json url', pr(3)), bash('gh pr view --json url', pr(7))], [7]],
+  ['its branch is named', [bash('git push origin fix-it && gh pr create | tail -2', 'hint'), bash('gh pr view other --json url', pr(3)), bash('gh pr view fix-it --json url', pr(7))], [7]],
+  ['a quoted text', [bash('git commit -m "docs: steps\ngh pr create --fill"', 'ok'), bash('gh pr view --json url', pr(7))], []],
+  ['a command in quotes that runs', [bash('URL="$(gh pr create --title "a b" --fill)"; echo "$URL"', pr(7))], [7]],
+] as const)
+  test(`created pull requests: ${why}`, async ($: any, on: any) => {
+    expect(await created($, on, [...rows])).toEqual([...numbers])
+  })
+
+for (const [command, isSent] of [
+  ['git log | head -3', true],
+  ['cd app && npm run test:unit 2>&1 | tail -5', true],
+  ['git commit -m "$(cat <<\'EOF\'\nfix; it\nEOF\n)"', true],
+  ['cat test/.env', false],
+  ['cat .git/config', false],
+  ['cat .env && git status', false],
+  ['git status; head .env', false],
+] as const)
+  test(`the result is ${isSent ? '' : 'not '}sent: ${command}`, async ($: any, on: any) => {
+    const { sent } = await summarize($, on, { rows: [bash(command, 'OUTPUT')] })
+    expect(sent.includes('OUTPUT')).toBe(isSent)
+  })
+
+// One long line of keys. The shifts move the cut to different places in a key.
+for (const shift of [0, 4, 8, 12, 16])
+  test(`a credential at the cut of the first line is masked, shift ${shift}`, async ($: any, on: any) => {
+    const text = 'sk-ant-secret123456 '.repeat(29)
+    const uses = Array.from({ length: 40 }, () => bash('git log', text).toolUses[0])
+    const many = Array.from({ length: 60 }, () => ({ role: 'user', text: 'y'.repeat(2000), toolUses: [] }))
+    const { sent } = await summarize($, on, { rows: [{ role: 'assistant', text: 'z'.repeat(shift + 1), toolUses: uses }, ...many] })
+    expect(sent).toMatch(/older messages left out/)
+    expect(/sk-/.test(sent)).toBe(false)
+  })
+
 test('errors and git results are sent, other results are not', async ($: any, on: any) => {
   const rows = [bash('make', 'BROKEN', true), bash('git status', 'CLEAN'), bash('cat notes', 'PRIVATE')]
   const { sent } = await summarize($, on, { rows })

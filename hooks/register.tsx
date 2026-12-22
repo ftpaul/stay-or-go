@@ -81,8 +81,35 @@ type ToolUse = SessionMessage['toolUses'][number]
 
 const commandOf = (u: ToolUse) => (typeof u.input.command === 'string' ? u.input.command : '')
 
-// Results that say how the work stands. Others, such as file contents, are not sent.
-const isTelling = (u: ToolUse) => u.isError === true || /\b(git|gh|test|tests)\b/.test(commandOf(u))
+// A command without the texts in it: here-documents and quoted strings go, but a `$(...)`
+// in double quotes stays, because it runs.
+const HEREDOC = /<<-?\s*(['"]?)(\w+)\1[\s\S]*?\n\s*\2\b/g
+const QUOTED = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g
+const bare = (command: string) =>
+  command
+    .replace(/\\\n/g, ' ')
+    .replace(HEREDOC, '')
+    .replace(QUOTED, text => (text.startsWith("'") ? "''" : (text.match(/\$\([^)]*\)?/g) ?? ['""']).join(' ').replace(/\s+/g, ' ')))
+
+// Results that say how the work stands are sent. Others, such as file contents, are not.
+// So each part of the command must be known, not only one: `cat .env && git status` is not sent.
+const TELLING = /^(?:git|gh)\s|^(?:npm|pnpm|yarn|bun|deno|go|cargo|make|mvn|gradle|dotnet|swift|claude)\s(?:.*\s)?tests?(?=[\s:]|$)/
+const SILENT = /^(?:(?:cd|echo|export|set|sleep|true|pwd|mkdir|rm|cp|mv|touch|exit)\b|[#)}])/
+const FILTER = /^(?:tail|head|grep|sort|uniq|wc|sed|awk|jq|cut|tr|cat|tee)\b/
+function isTelling(u: ToolUse) {
+  if (u.isError) return true
+  const parts = bare(commandOf(u))
+    .split(/\n|;|&&|\|\|/)
+    .map(part => part.trim().replace(/^[({]\s*/, '').replace(/^(?:\w+=\S*\s+)+/, ''))
+    .filter(Boolean)
+  return (
+    parts.some(part => TELLING.test(part)) &&
+    parts.every(part => {
+      const [first = '', ...filters] = part.split('|').map(piece => piece.trim())
+      return (TELLING.test(first) || SILENT.test(first)) && filters.every(piece => FILTER.test(piece))
+    })
+  )
+}
 
 async function describe($: EngineInterface, r: SessionMessage, limit: number) {
   const tools: string[] = []
@@ -109,7 +136,7 @@ async function transcript($: EngineInterface, rows: readonly SessionMessage[]) {
     if (lines.join('\n').length <= MAX_CHARS) return lines.join('\n')
   }
   // Still too long: keep the first message, which often holds the goal, and the newest.
-  const first = (lines[0] ?? '').slice(0, MAX_CHARS / 10)
+  const first = await cut($, lines[0] ?? '', MAX_CHARS / 10)
   const gap = '[older messages left out]'
   const kept: string[] = []
   let size = first.length + gap.length + 1
@@ -121,38 +148,62 @@ async function transcript($: EngineInterface, rows: readonly SessionMessage[]) {
   return [first, gap, ...kept].join('\n')
 }
 
-// `gh pr create` as a command, not as words in a quoted text or a here-document.
-const HEREDOC = /<<-?\s*(['"]?)(\w+)\1[\s\S]*?\n\s*\2\b/g
-const CREATE = /(?:^|[\n;&|(])\s*(?:\w+=\S*\s+)*gh\s+pr\s+create\b/
-const isCreate = (u: ToolUse) => CREATE.test(commandOf(u).replace(HEREDOC, ''))
 const PULL_REQUEST = /https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\/pull\/\d+/g
+const CREATE = /(?:^|[\n;&|(])\s*(?:\w+=\S*\s+)*gh\s+pr\s+create\b([^\n;&|]*)/g
+// These options create nothing on the command line.
+const NO_CREATE = /\s(?:--dry-run|--help|-h|--web|-w)\b/
+const countCreates = (u: ToolUse) =>
+  [...bare(commandOf(u)).matchAll(CREATE)].filter(([, options = '']) => !NO_CREATE.test(options)).length
+// `gh pr view` and the like, with the pull request or branch it names, if any.
+const LOOK = /(?:^|[\n;&|(])\s*gh\s+pr\s+(?:view|status|list)\b[ \t]*([^\s;&|)]*)/
+const EXISTS = /a pull request for branch .* already exists/i
+const FAILED = /pull request create failed|GraphQL:|gh auth login|^(?:error|fatal|aborted|could not|must|unknown)\b/im
 
-// Only pull requests this session created, not ones it read. `gh` prints the address
-// alone on a line. A command such as `| tail -2` can cut it off: then the next new
-// address that Claude reads or writes is the one.
+// Only pull requests this session created, not ones it read. A new one has an address
+// that was not seen before, and the highest number. `gh` prints it alone on a line. A
+// command such as `| tail -2` can cut it off: then it comes from what Claude writes next,
+// or from the next `gh pr` command about its branch.
 function createdPullRequests(rows: readonly SessionMessage[]) {
-  const urls = new Set<string>()
+  const created = new Set<string>()
+  const seen = new Set<string>()
   let isMissing = false
+  let creator = ''
+  // About the current branch, or a branch that the create command named. Not a number.
+  const isOwn = (u: ToolUse) => {
+    const name = LOOK.exec(bare(commandOf(u)))?.[1]
+    return name !== undefined && (!name || name.startsWith('-') || (!/^\d+$/.test(name) && creator.includes(name)))
+  }
+  const numberOf = (url: string) => Number(url.slice(url.lastIndexOf('/') + 1))
+  const add = (urls: readonly string[], count: number) => {
+    const fresh = [...new Set(urls)].filter(url => !seen.has(url)).sort((a, b) => numberOf(b) - numberOf(a))
+    const found = fresh.slice(0, count).reverse()
+    for (const url of found) created.add(url)
+    return found.length > 0
+  }
   const lookIn = (text: string) => {
-    const url = isMissing ? text.match(PULL_REQUEST)?.find(found => !urls.has(found)) : undefined
-    if (url === undefined) return
-    urls.add(url)
-    isMissing = false
+    if (isMissing && add(text.match(PULL_REQUEST) ?? [], 1)) isMissing = false
+  }
+  const markSeen = (text: string) => {
+    for (const url of text.match(PULL_REQUEST) ?? []) seen.add(url)
   }
   for (const r of rows) {
     if (r.role === 'assistant') lookIn(r.text)
+    markSeen(r.text)
     for (const u of r.toolUses) {
       const text = u.text ?? ''
-      if (u.isError || !isCreate(u)) {
+      const count = countCreates(u)
+      if (count > 0) {
+        creator = commandOf(u)
+        const alone = text.split('\n').map(line => line.trim()).filter(line => line && line.replace(PULL_REQUEST, '') === '')
+        const isFound = !EXISTS.test(text) && add(alone, count)
+        isMissing = !isFound && !u.isError && !EXISTS.test(text) && !FAILED.test(text)
+      } else if (isOwn(u)) {
         lookIn(text)
-        continue
       }
-      const printed = text.split('\n').map(line => line.trim()).filter(line => line.replace(PULL_REQUEST, '') === '' && line)
-      for (const url of printed) urls.add(url)
-      isMissing = printed.length === 0
+      markSeen(text)
     }
   }
-  return [...urls]
+  return [...created]
 }
 
 async function branchOf($: EngineInterface, cwd: string) {
