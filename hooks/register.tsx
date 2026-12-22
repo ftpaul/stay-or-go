@@ -443,7 +443,7 @@ export const register: Register = on => {
         </Text>
         {step === 'writing' ? <Text dimColor>Writing summary…</Text> : null}
         {step === 'copied' ? <Text dimColor>Summary copied. Paste it in a new session.</Text> : null}
-        {step === 'failed' ? <Text color="yellow">{`Summary failed: ${reason}. Try again.`}</Text> : null}
+        {step === 'failed' ? <Text color="yellow">{reason ? `Summary failed: ${reason}. Try again.` : 'Summary failed. Try again.'}</Text> : null}
         {step === 'idle' || step === 'failed' ? (
           <Button key="copy-summary" label="Copy summary" onPress={press => copySummary($, press.surface)} />
         ) : null}
