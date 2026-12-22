@@ -67,7 +67,7 @@ The call sends up to about 100,000 characters of the session:
 - Messages. They are cut only when the session is too long.
 - Tool names, file paths and the start of commands.
 - The start and end of error messages.
-- The start and end of `git`, `gh` and test results. A result is not sent if the same command also does something else, such as read a file.
+- The start and end of the results of some `git`, `gh` and test commands, such as `git status`, `gh pr view` and `npm test`. A result is not sent if the command shows file contents, such as `git diff`, uses a variable, or also does something that is not on the list, such as read a file.
 
 Claude Code masks the keys, tokens and passwords that it finds before the text goes out. This masking can miss some. The summary goes only to your clipboard. It contains the path of the transcript file, so check it before you share it.
 

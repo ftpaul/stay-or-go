@@ -91,22 +91,62 @@ const bare = (command: string) =>
     .replace(HEREDOC, '')
     .replace(QUOTED, text => (text.startsWith("'") ? "''" : (text.match(/\$\([^)]*\)?/g) ?? ['""']).join(' ').replace(/\s+/g, ' ')))
 
+// The same command for the privacy check, which must not miss a part that runs. Texts
+// become `Q`. A text or here-document that runs or shows something keeps a `$`.
+const HEREDOC_PARTS = /<<-?\s*(['"]?)(\w+)\1([^\n]*)\n(?:([\s\S]*?)\n)??[ \t]*\2(?=[\s)]|$)/g
+const TEXT = /\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?<=^|\s)#[^\n]*/g
+const runs = (text: string) => /[$`]/.test(text.replace(/\\[\s\S]/g, ''))
+const plain = (command: string) =>
+  command
+    .replace(/\\\n/g, ' ')
+    .replace(/\$(?:\?|\{PIPESTATUS\[\d+\]\})/g, '0')
+    .replace(HEREDOC_PARTS, (_, quote, _name, rest, body = '') => ` ${rest}${!quote && runs(body) ? ' $' : ''}`)
+    .replace(TEXT, text => {
+      if (text.startsWith('#')) return ''
+      return text.startsWith('"') && runs(text.replace(/\$\(\s*cat\s*\)/g, '')) ? '$' : 'Q'
+    })
+    .replace(/\d?>&\d|&?\d?>>?\s*\/dev\/null/g, '')
+
 // Results that say how the work stands are sent. Others, such as file contents, are not.
-// So each part of the command must be known, not only one: `cat .env && git status` is not sent.
-const TELLING = /^(?:git|gh)\s|^(?:npm|pnpm|yarn|bun|deno|go|cargo|make|mvn|gradle|dotnet|swift|claude)\s(?:.*\s)?tests?(?=[\s:]|$)/
-const SILENT = /^(?:(?:cd|echo|export|set|sleep|true|pwd|mkdir|rm|cp|mv|touch|exit)\b|[#)}])/
-const FILTER = /^(?:tail|head|grep|sort|uniq|wc|sed|awk|jq|cut|tr|cat|tee)\b/
+// So each part of the command must be on a list: `cat .env && git status` is not sent.
+const GIT = String.raw`^git\s+(?:-C\s+\S+\s+|-c\s+user\.\w+=\S*\s+|--no-pager\s+)*`
+const LOG_OPTION = String.raw`-n?\s*\d+|--(?:oneline|stat|shortstat|numstat|name-only|name-status|graph|all|reverse|follow|merges|no-merges|first-parent|left-right|cherry-pick|abbrev-commit|no-color|no-patch|cached|staged|decorate|no-decorate|(?:format|pretty|date|since|until|after|before|author|grep|max-count)=\S*)(?=\s|$)`
+const onlyLogOptions = String.raw`(?!.*\s(?!${LOG_OPTION})-)`
+const TELLING = [
+  // These can print the contents of files, so only with options that do not.
+  new RegExp(String.raw`${GIT}log\b${onlyLogOptions}`),
+  new RegExp(String.raw`${GIT}(?:diff|show)\b(?=.*\s--(?:stat|shortstat|numstat|name-only|name-status)(?=\s|$))${onlyLogOptions}(?!.*(?::|\sQ))`),
+  new RegExp(String.raw`${GIT}(?:status|commit)\b(?!.*\s(?:-\w*[vp]|--verbose|--patch))`),
+  new RegExp(
+    String.raw`${GIT}(?:add|branch|checkout|cherry-pick|fetch|for-each-ref|ls-files|ls-remote|ls-tree|merge|merge-base|pull|push|rebase|reset|restore|rev-list|rev-parse|revert|rm|switch|tag|worktree|stash\s+(?:list|push|pop|apply|drop))(?=\s|$)(?!.*\s(?:-p\b|--patch|--show-current-patch))`,
+  ),
+  /^gh\s+(?:pr|issue|run|release|workflow)\s+(?:create|view|list|status|checks|merge|ready|edit|close|reopen|comment|review|watch)(?=\s|$)(?!.*\s--log(?!-failed))/,
+  /^(?:npm|pnpm|yarn|bun|deno|go|cargo|make|mvn|gradle|dotnet|swift|claude)\s+(?:(?:run|plugin|-\S+)\s+)*tests?(?=[\s:]|$)/,
+]
+const SILENT = /^(?:(?:cd|echo|sleep|true|pwd|mkdir|rm|cp|mv|touch|exit)(?=\s|$)|export\s+\w+=|set\s+[-+]\w|[)}])/
+// They read only what comes through the pipe: no file name, and no `grep -r` or `-f`.
+const FILTER = [
+  /^(?:head|tail)(?:\s+-(?:[nc]\s*)?\+?\d+)*$/,
+  /^(?:cat|wc|sort|uniq)(?:\s+-[a-zA-Z]+)*$/,
+  /^grep(?:\s+-(?:[ABCm]\s*)?\d+|\s+-[abchilnoqsvwxzEFGHLPT]+)*\s+(?!-)\S+$/,
+]
+const isAny = (list: readonly RegExp[], text: string) => list.some(pattern => pattern.test(text))
 function isTelling(u: ToolUse) {
   if (u.isError) return true
-  const parts = bare(commandOf(u))
+  const command = plain(commandOf(u))
+  // Variables, `$(...)`, `<(...)`, a quote that does not close, and other devices.
+  if (/[$`'"]|[<>]\(|\/dev\//.test(command)) return false
+  const parts = command
     .split(/\n|;|&&|\|\|/)
     .map(part => part.trim().replace(/^[({]\s*/, '').replace(/^(?:\w+=\S*\s+)+/, ''))
     .filter(Boolean)
   return (
-    parts.some(part => TELLING.test(part)) &&
+    parts.some(part => isAny(TELLING, part)) &&
     parts.every(part => {
+      // A single `&` starts another command.
+      if (part.includes('&')) return false
       const [first = '', ...filters] = part.split('|').map(piece => piece.trim())
-      return (TELLING.test(first) || SILENT.test(first)) && filters.every(piece => FILTER.test(piece))
+      return (isAny(TELLING, first) || SILENT.test(first)) && filters.every(piece => isAny(FILTER, piece))
     })
   )
 }
@@ -161,8 +201,8 @@ const FAILED = /pull request create failed|GraphQL:|gh auth login|^(?:error|fata
 
 // Only pull requests this session created, not ones it read. A new one has an address
 // that was not seen before, and the highest number. `gh` prints it alone on a line. A
-// command such as `| tail -2` can cut it off: then it comes from what Claude writes next,
-// or from the next `gh pr` command about its branch.
+// command such as `| tail -2` can cut it off: then it comes from the next `gh pr` command
+// about its branch. Never from what Claude writes, which can name another pull request.
 function createdPullRequests(rows: readonly SessionMessage[]) {
   const created = new Set<string>()
   const seen = new Set<string>()
@@ -187,7 +227,6 @@ function createdPullRequests(rows: readonly SessionMessage[]) {
     for (const url of text.match(PULL_REQUEST) ?? []) seen.add(url)
   }
   for (const r of rows) {
-    if (r.role === 'assistant') lookIn(r.text)
     markSeen(r.text)
     for (const u of r.toolUses) {
       const text = u.text ?? ''
@@ -197,6 +236,8 @@ function createdPullRequests(rows: readonly SessionMessage[]) {
         const alone = text.split('\n').map(line => line.trim()).filter(line => line && line.replace(PULL_REQUEST, '') === '')
         const isFound = !EXISTS.test(text) && add(alone, count)
         isMissing = !isFound && !u.isError && !EXISTS.test(text) && !FAILED.test(text)
+        // A command can print it inside a line, such as `echo "PR: $URL"`.
+        lookIn(text)
       } else if (isOwn(u)) {
         lookIn(text)
       }
