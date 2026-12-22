@@ -5,7 +5,7 @@ const HOUR = 60 * MIN
 const NOW = 1_800_000_000_000
 const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
 
-type Setup = { id?: string; rows?: unknown[]; isAnswered?: boolean; isCopied?: boolean; during?: () => unknown; usage?: unknown }
+type Setup = { id?: string; rows?: unknown[]; isAnswered?: boolean; isCopied?: boolean; during?: () => unknown; usage?: unknown; branch?: string; transcriptPath?: string }
 
 // Hooks here stand for the engine beneath the plugin.
 function engine(on: any, setup: Setup = {}) {
@@ -21,6 +21,13 @@ function engine(on: any, setup: Setup = {}) {
     calls.model += 1
     calls.prompts.push(e.prompt)
     return { value: isAnswered ? { isAnswered, text: 'SUMMARY', usage: {} } : { isAnswered, reason: 'api-error' } }
+  })
+  on('session.root', () => ({ value: '/Users/me/app' }))
+  on('session.info', () => ({ value: { transcriptPath: setup.transcriptPath ?? '/Users/me/.claude/projects/app/one.jsonl' } }))
+  on('process.run', () => {
+    const stdout = setup.branch === undefined ? '' : `${setup.branch}\n`
+    const exitCode = setup.branch === undefined ? 128 : 0
+    return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('session.id', () => ({ value: setup.id ?? 'one' }))
   on('session.usage', () => ({ value: setup.usage ?? { context: {} } }))
@@ -211,7 +218,7 @@ test('the button copies a summary that names the files', async ($: any, on: any)
   await ui.press({ key: 'copy-summary' })
   expect((await ui.find({ type: 'Text', text: /Summary/ }))?.text).toBe('Summary copied. Paste it in a new session.')
   expect(await ui.find({ key: 'copy-summary' })).toBe(undefined)
-  expect(calls.copied[0].text).toBe('SUMMARY')
+  expect(calls.copied[0].text).toMatch(/\n\nSUMMARY\n$/)
   expect(calls.copied[0].surface).toBe('desktop')
   expect(calls.prompts[0]).toMatch(/Edit: src\/a\.ts/)
   await ui.unmount()
@@ -318,14 +325,181 @@ test('a session resumed after an aborted first request records no start size', a
   expect((await row($)).color).toBe(undefined)
 })
 
-test('a long transcript stays within the masking limit', async ($: any, on: any) => {
-  const setup: Setup = {}
-  const { calls } = engine(on, setup)
+const URL = 'https://github.com/me/app/pull/7'
+const bash = (command: string, text: string, isError?: true) => ({
+  role: 'assistant',
+  text: '',
+  toolUses: [{ tool_use_id: command, tool: 'Bash', input: { command }, text, ...(isError ? { isError } : {}) }],
+})
+
+// Presses the button, and gives the copied text and the transcript sent to the model.
+async function summarize($: any, on: any, setup: Setup) {
+  const { rows } = setup
+  const live: Setup = { ...setup, rows: [] }
+  const { calls } = engine(on, live)
   await session($, 101_000, 215_000, 3 * HOUR)
-  setup.rows = Array.from({ length: 400 }, () => ({ role: 'user', text: 'y'.repeat(2000), toolUses: [] }))
+  live.rows = rows
   const ui = await mount($)
   await ui.press({ key: 'copy-summary' })
-  const sent = calls.prompts[0]?.split('Under 300 words.\n\n')[1] ?? ''
-  expect(sent.length > 90_000 && sent.length <= 100_000).toBe(true)
   await ui.unmount()
+  return { copied: calls.copied[0]?.text as string, sent: (calls.prompts[0]?.split('SESSION:\n')[1] ?? '') as string }
+}
+
+test('the links come first, written by code', async ($: any, on: any) => {
+  const rows = [...ROWS, bash('git push && gh pr create --fill', `Creating pull request\n${URL}\n`)]
+  const { copied } = await summarize($, on, { rows, branch: 'fix-it' })
+  expect(copied).toBe(
+    'Hand-off from an earlier Claude Code session, written 15 Jan 2027, 08:00 UTC. ' +
+      'The state can be older than the repository: check the links before you act.\n\n' +
+      '## Links\n' +
+      `- Pull request created: ${URL}\n` +
+      '- Branch: fix-it\n' +
+      '- Folder: ~/app\n' +
+      '- Full transcript, if a detail is missing: ~/.claude/projects/app/one.jsonl\n\n' +
+      'SUMMARY\n',
+  )
+})
+
+test('a link that does not exist is left out', async ($: any, on: any) => {
+  const { copied } = await summarize($, on, { rows: ROWS, transcriptPath: '' })
+  expect(copied).toMatch(/## Links\n- Folder: \/Users\/me\/app\n\nSUMMARY/)
+})
+
+test('a pull request that was only read, or not created, is not listed', async ($: any, on: any) => {
+  const rows = [bash('gh pr view 7', URL), bash('gh pr create', `already exists:\n${URL}`, true)]
+  expect((await summarize($, on, { rows })).copied.includes('Pull request created')).toBe(false)
+})
+
+test('an address cut from the output is found in what follows', async ($: any, on: any) => {
+  const rows = [
+    { role: 'assistant', text: 'See https://github.com/me/app/pull/1', toolUses: [] },
+    bash('gh pr create --fill 2>&1 | tail -2', 'a hint from gh'),
+    bash('gh pr view --json url', `{"url":"${URL}"}`),
+    { role: 'assistant', text: 'Like https://github.com/me/app/pull/2', toolUses: [] },
+  ]
+  const { copied } = await summarize($, on, { rows })
+  expect(copied.match(/Pull request created: .*/g)).toEqual([`Pull request created: ${URL}`])
+})
+
+test('the words "gh pr create" inside a text are not a command', async ($: any, on: any) => {
+  const rows = [bash("grep 'gh pr create' log", URL), bash("cat > notes <<'EOF'\nrun:\ngh pr create\nEOF", URL)]
+  expect((await summarize($, on, { rows })).copied.includes('Pull request created')).toBe(false)
+})
+
+const created = async ($: any, on: any, rows: unknown[]) =>
+  ((await summarize($, on, { rows })).copied.match(/(?<=Pull request created: \S*\/pull\/)\d+/g) ?? []).map(Number)
+const pr = (n: number) => `https://github.com/me/app/pull/${n}`
+
+for (const [why, rows, numbers] of [
+  ['a piped failure: it exists', [bash('gh pr create 2>&1 | tail -3', `a pull request for branch "x" into branch "main" already exists:\n${pr(7)}`), bash('gh pr view --json url', pr(7))], []],
+  ['a piped failure: no login', [bash('gh pr create | tail -3', 'To get started with GitHub CLI, please run:  gh auth login'), bash('gh pr list', pr(3))], []],
+  ['a dry run', [bash('gh pr create --fill --dry-run', 'Would have created'), bash('gh pr list', pr(3))], []],
+  ['a later part fails', [bash('gh pr create --fill && gh pr checks', `${pr(7)}\nbuild pending`, true)], [7]],
+  ['a list in the same command', [bash('gh pr create --fill && gh pr list', `${pr(7)}\n${pr(7)}\n${pr(5)}\n${pr(4)}`)], [7]],
+  ['two in one command', [bash('gh pr create -H a; gh pr create -H b', `${pr(7)}\n${pr(8)}`)], [7, 8]],
+  ['another one is read first', [bash('gh pr create | tail -2', 'hint'), bash('gh pr view 3 --json url', pr(3)), bash('gh pr view --json url', pr(7))], [7]],
+  ['its branch is named', [bash('git push origin fix-it && gh pr create | tail -2', 'hint'), bash('gh pr view other --json url', pr(3)), bash('gh pr view fix-it --json url', pr(7))], [7]],
+  ['a quoted text', [bash('git commit -m "docs: steps\ngh pr create --fill"', 'ok'), bash('gh pr view --json url', pr(7))], []],
+  ['Claude names another one', [bash('gh pr create | tail -1', 'hint'), { role: 'assistant', text: `This follows ${pr(2)}`, toolUses: [] }], []],
+  ['inside a line', [bash('URL=$(gh pr create --fill); echo "PR: $URL"', `PR: ${pr(7)}`)], [7]],
+  ['a command in quotes that runs', [bash('URL="$(gh pr create --title "a b" --fill)"; echo "$URL"', pr(7))], [7]],
+] as const)
+  test(`created pull requests: ${why}`, async ($: any, on: any) => {
+    expect(await created($, on, [...rows])).toEqual([...numbers])
+  })
+
+for (const [command, isSent] of [
+  ['git log | head -3', true],
+  ['cd app && npm run test:unit 2>&1 | tail -5', true],
+  ['git commit -m "$(cat <<\'EOF\'\nfix; it\nEOF\n)"', true],
+  ['cat test/.env', false],
+  ['cat .git/config', false],
+  ['cat .env && git status', false],
+  ['git status; head .env', false],
+  ['git -C app status -sb && git log --oneline -5', true],
+  ['git diff --stat main | tail -3', true],
+  ["git push 2>&1 | grep -v 'remote:' | head -20; echo \"exit $?\"", true],
+  ["gh pr view 7 --json url --jq '.url' 2>/dev/null", true],
+  ["# don't stop\ngit status", true],
+  ['git add a.md && git -c user.name="A B" -c user.email=a@b.c commit -q -m "fix" && git push -q', true],
+  ['git -c core.pager="cat .env" log', false],
+  ['git status & cat .env', false],
+  ['git status | cat - .env', false],
+  ['git status | grep KEY .env', false],
+  ['git status | grep -r KEY', false],
+  ['git status | sed "r .env"', false],
+  ['echo "$(cat .env)"; git status', false],
+  ['echo "`cat .env`"; git status', false],
+  ['echo $API_KEY; git status', false],
+  ['echo "$API_KEY"; git status', false],
+  ['export; git status', false],
+  ['set; git status', false],
+  ["# don't stop\ncat .env\necho 'x'; git status", false],
+  ["echo don\\'t; cat .env; echo 'x'; git status", false],
+  ['git commit -F - <<EOF; cat .env\nfix\nEOF', false],
+  ['git commit -F - <<EOF\n$(cat .env)\nEOF', false],
+  ['git diff', false],
+  ['git diff --stat -p', false],
+  ['git log -p', false],
+  ['git log --patch', false],
+  ['git show HEAD:.env', false],
+  ['git show --stat "HEAD:.env"', false],
+  ['git stash show -p', false],
+  ['git config --list', false],
+  ['git remote -v', false],
+  ['gh auth token', false],
+  ['gh api user', false],
+  ['gh run view 1 --log', false],
+] as const)
+  test(`the result is ${isSent ? '' : 'not '}sent: ${command}`, async ($: any, on: any) => {
+    const { sent } = await summarize($, on, { rows: [bash(command, 'OUTPUT')] })
+    expect(sent.includes('OUTPUT')).toBe(isSent)
+  })
+
+// One long line of keys. The shifts move the cut to different places in a key.
+for (const shift of [0, 4, 8, 12, 16])
+  test(`a credential at the cut of the first line is masked, shift ${shift}`, async ($: any, on: any) => {
+    const text = 'sk-ant-secret123456 '.repeat(29)
+    const uses = Array.from({ length: 40 }, () => bash('git log', text).toolUses[0])
+    const many = Array.from({ length: 60 }, () => ({ role: 'user', text: 'y'.repeat(2000), toolUses: [] }))
+    const { sent } = await summarize($, on, { rows: [{ role: 'assistant', text: 'z'.repeat(shift + 1), toolUses: uses }, ...many] })
+    expect(sent).toMatch(/older messages left out/)
+    expect(/sk-/.test(sent)).toBe(false)
+  })
+
+test('errors and git results are sent, other results are not', async ($: any, on: any) => {
+  const rows = [bash('make', 'BROKEN', true), bash('git status', 'CLEAN'), bash('cat notes', 'PRIVATE')]
+  const { sent } = await summarize($, on, { rows })
+  expect(sent).toMatch(/BROKEN[\s\S]*CLEAN/)
+  expect(sent.includes('PRIVATE')).toBe(false)
+})
+
+test('a credential at the cut of a result is masked', async ($: any, on: any) => {
+  const key = 'sk-ant-secret123456'
+  // The key lies across the last kept characters, and in a second one across the first.
+  const text = `${'x'.repeat(289)} ${key} ${'y'.repeat(2000)} ${key} ${'z'.repeat(289)}`
+  const { sent } = await summarize($, on, { rows: [bash('git log', text)] })
+  expect(sent).toMatch(/git log/)
+  expect(/sk-|secret|123456/.test(sent)).toBe(false)
+})
+
+test('a long message is sent whole, without system reminders', async ($: any, on: any) => {
+  const text = `<system-reminder>NOISE</system-reminder>${'y'.repeat(20_000)}END`
+  const { sent } = await summarize($, on, { rows: [{ role: 'user', text, toolUses: [] }] })
+  expect(sent.length > 20_000 && sent.endsWith('END')).toBe(true)
+  expect(sent.includes('NOISE')).toBe(false)
+})
+
+test('a very long message does not push out the others', async ($: any, on: any) => {
+  const say = (text: string) => ({ role: 'user', text, toolUses: [] })
+  const { sent } = await summarize($, on, { rows: [say('GOAL'), say('y'.repeat(300_000)), say('LAST')] })
+  expect(sent).toMatch(/GOAL[\s\S]*LAST/)
+  expect(sent.length <= 100_000).toBe(true)
+})
+
+test('a long transcript stays within the masking limit, and keeps the first message', async ($: any, on: any) => {
+  const many = Array.from({ length: 400 }, () => ({ role: 'user', text: 'y'.repeat(2000), toolUses: [] }))
+  const { sent } = await summarize($, on, { rows: [{ role: 'user', text: 'GOAL', toolUses: [] }, ...many] })
+  expect(sent.startsWith('USER: GOAL\n[older messages left out]')).toBe(true)
+  expect(sent.length > 90_000 && sent.length <= 100_000).toBe(true)
 })

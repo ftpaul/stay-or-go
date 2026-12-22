@@ -39,7 +39,14 @@ The yellow line shows only when both are true:
 - The session was idle for 60 minutes or more.
 - The context is at least 100K tokens larger than at the first response of the session.
 
-Press **Copy summary** to copy a summary of the session. Then start a new session and paste it.
+Press **Copy summary** to copy a summary of the session. Then start a new session and paste it. The summary takes about 15 to 30 seconds, and has these parts:
+
+- **Links**: the pull requests that the session created with `gh`, the branch, the folder and the transcript file. Code writes this part, so the addresses are exact.
+- **Goal**, **State now** and **Next step**.
+- **Decisions**, with the reasons, and **Tried and rejected**.
+- **Facts to keep**: commands, limits and numbers.
+
+A part with nothing to say is left out.
 
 Resumed sessions show the line too. A session that started before you installed this mod does not show the yellow line, because its start size is unknown.
 
@@ -53,7 +60,16 @@ This limit is an estimate from a small sample. The effect on subscription limits
 
 The line makes no model calls.
 
-The **Copy summary** button makes one call to Claude Haiku on your account. It sends up to about 100,000 characters of the session: messages, tool names, file paths and the start of commands. Claude Code masks the keys, tokens and passwords that it finds before the text goes out. This masking can miss some. The summary goes only to your clipboard.
+The **Copy summary** button makes one call to Claude Haiku on your account. The estimated cost at API prices was at most $0.012 for each summary, in a test on 16 sessions. On a subscription, the call uses your plan's limits instead.
+
+The call sends up to about 100,000 characters of the session:
+
+- Messages. They are cut only when the session is too long.
+- Tool names, file paths and the start of commands.
+- The start and end of error messages.
+- The start and end of the results of some `git`, `gh` and test commands, such as `git status`, `gh pr view` and `npm test`. A result is not sent if the command shows file contents, such as `git diff`, uses a variable, or also does something that is not on the list, such as read a file.
+
+Claude Code masks the keys, tokens and passwords that it finds before the text goes out. This masking can miss some. The summary goes only to your clipboard. It contains the path of the transcript file, so check it before you share it.
 
 The mod saves four numbers with the conversation: the cache expiry time, the cache lifetime, the context size and the start size.
 
